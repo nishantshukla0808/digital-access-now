@@ -1,3 +1,4 @@
+import { requirePortalRole } from '@/lib/auth/guards'
 import { createServiceClient } from '@/lib/supabase/service'
 import type { ExpectedAttendeeInput } from '@/lib/meeting-attendance'
 import { MeetingsClient } from './meetings-client'
@@ -21,6 +22,11 @@ export type MeetingWithCounts = {
 }
 
 export default async function AdminMeetingsPage() {
+  // Admin only. Checked here as well as in the layout: a layout alone is
+  // not enough, because client-side navigation can render a page without
+  // re-running its layout.
+  await requirePortalRole(['ADMIN'])
+
   const service = createServiceClient()
 
   // If the meetings tables don't exist yet (SQL file not run), the query

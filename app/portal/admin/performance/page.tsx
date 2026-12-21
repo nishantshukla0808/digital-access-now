@@ -1,3 +1,4 @@
+import { requirePortalRole } from '@/lib/auth/guards'
 import { adminNavItems } from '@/components/portal/portal-nav'
 import { PortalShell } from '@/components/portal/portal-shell'
 import { createClient } from '@/lib/supabase/server'
@@ -26,6 +27,11 @@ export default async function AdminPerformancePage({
 }: {
   searchParams?: Promise<{ month?: string }>
 }) {
+  // Admin only. Checked here as well as in the layout: a layout alone is
+  // not enough, because client-side navigation can render a page without
+  // re-running its layout.
+  await requirePortalRole(['ADMIN'])
+
   const supabase = await createClient()
   const { month: monthParam } = (await searchParams) ?? {}
   const month = parseMonthParam(monthParam)

@@ -1,7 +1,13 @@
+import { requirePortalRole } from '@/lib/auth/guards'
 import { createServiceClient } from '@/lib/supabase/service'
 import { UsersClient } from './users-client'
 
 export default async function AdminUsersPage() {
+  // Admin only. Checked here as well as in the layout: a layout alone is
+  // not enough, because client-side navigation can render a page without
+  // re-running its layout.
+  await requirePortalRole(['ADMIN'])
+
   const service = createServiceClient()
 
   // Newsletter columns come from supabase/add-newsletter-optin.sql.

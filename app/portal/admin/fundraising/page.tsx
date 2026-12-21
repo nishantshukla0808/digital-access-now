@@ -1,7 +1,13 @@
+import { requirePortalRole } from '@/lib/auth/guards'
 import { createServiceClient } from '@/lib/supabase/service'
 import { FundraisingClient } from './fundraising-client'
 
 export default async function AdminFundraisingPage() {
+  // Admin only. Checked here as well as in the layout: a layout alone is
+  // not enough, because client-side navigation can render a page without
+  // re-running its layout.
+  await requirePortalRole(['ADMIN'])
+
   const service = createServiceClient()
   const { data: rows } = await service.from('site_metrics').select('key, value')
 

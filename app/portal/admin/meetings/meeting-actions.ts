@@ -1,7 +1,7 @@
 'use server'
 
 import { revalidatePath } from 'next/cache'
-import { createClient } from '@/lib/supabase/server'
+import { requireAdmin } from '@/lib/auth/guards'
 import { createServiceClient } from '@/lib/supabase/service'
 import {
   computeAttendance,
@@ -13,40 +13,7 @@ import {
   type ExpectedAttendeeInput,
 } from '@/lib/meeting-attendance'
 
-// ─── Admin guard ────────────────────────────────────────────────────────────
-// Same defence-in-depth idea as audit §10: the RLS policies on meetings /
-// meeting_attendance are the backstop, and the action itself checks the
-// caller is an admin first. ADMIN is accepted from EITHER role system
-// because the live DB still carries both (audit §7.5) — roles[] is the
-// future-proof half; drop the `role` half once the clean backend removes
-// the single `role` column.
-async function requireAdmin(): Promise<
-  | { service: ReturnType<typeof createServiceClient>; userId: string }
-  | { error: string }
-> {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return { error: 'Not authenticated' }
-  const service = createServiceClient()
-
-  // Try roles[] first; fall back to the single role column if roles is
-  // not in the live schema yet (same fallback pattern as the team page).
-  let { data: profile, error } = await service
-    .from('users')
-    .select('role, roles')
-    .eq('id', user.id)
-    .single()
-  if (error && /roles/.test(error.message)) {
-    const fallback = await service.from('users').select('role').eq('id', user.id).single()
-    profile = fallback.data as typeof profile
-    error = fallback.error
-  }
-  if (error || !profile) return { error: 'Could not load your profile.' }
-  const roles = (profile as { roles?: string[] | null }).roles ?? []
-  const isAdmin = roles.includes('ADMIN') || (profile as { role?: string | null }).role === 'ADMIN'
-  if (!isAdmin) return { error: 'Admin access required.' }
-  return { service, userId: user.id }
-}
+// Admin guard: shared with admin-actions.ts, see lib/auth/guards.ts.
 
 // Row shape the client sends after parsing + previewing the CSV.
 // Flags are NOT trusted from the client — they are recomputed here.

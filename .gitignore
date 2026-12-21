@@ -29,3 +29,6 @@ next-env.d.ts
 
 # internal docs (not for public repo)
 /docs
+
+# isolated vercel cli login
+.vercel-cli

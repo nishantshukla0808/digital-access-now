@@ -1,3 +1,4 @@
+import { requirePortalRole } from '@/lib/auth/guards'
 import { adminNavItems } from '@/components/portal/portal-nav'
 import { PortalShell } from '@/components/portal/portal-shell'
 import { createServiceClient } from '@/lib/supabase/service'
@@ -15,6 +16,11 @@ export type PendingItem = {
 }
 
 export default async function AdminApprovalsPage() {
+  // Admin only. Checked here as well as in the layout: a layout alone is
+  // not enough, because client-side navigation can render a page without
+  // re-running its layout.
+  await requirePortalRole(['ADMIN'])
+
   const supabase = createServiceClient()
 
   // Fetch all pending items across tables in parallel

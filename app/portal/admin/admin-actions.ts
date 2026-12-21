@@ -1,11 +1,29 @@
 'use server'
 
 import { revalidatePath } from 'next/cache'
-import { createServiceClient } from '@/lib/supabase/service'
+import { requireAdmin } from '@/lib/auth/guards'
+
+// Every action here uses the service role (bypasses RLS), so each one MUST
+// call requireAdmin() first. Arguments come straight from the browser, so
+// table names, statuses and roles are re-checked at runtime too.
+const CONTENT_TABLES = ['reports', 'events', 'resources', 'vlogs'] as const
+const REVIEW_TABLES = [...CONTENT_TABLES, 'volunteer_attendance'] as const
+const REVIEW_ACTIONS = ['published', 'rejected', 'verified'] as const
+const ASSIGNABLE_ROLES = ['ADMIN', 'CHAPTER', 'VOLUNTEER'] as const
+
+function isOneOf<T extends string>(list: readonly T[], value: unknown): value is T {
+  return typeof value === 'string' && (list as readonly string[]).includes(value)
+}
+
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 64
+}
 
 // ─── Add Team Member ────────────────────────────────────────────────────────
 export async function addTeamMember(formData: FormData): Promise<{ error?: string }> {
-  const service = createServiceClient()
+  const guard = await requireAdmin()
+  if ('error' in guard) return { error: guard.error }
+  const { service } = guard
   const name       = (formData.get('name')       as string)?.trim()
   const role_title = (formData.get('role_title') as string)?.trim()
   const country    = (formData.get('country')    as string)?.trim() || 'Global'
@@ -46,7 +64,10 @@ export async function addTeamMember(formData: FormData): Promise<{ error?: strin
 
 // ─── Remove Team Member ─────────────────────────────────────────────────────
 export async function removeTeamMember(id: string): Promise<{ error?: string }> {
-  const service = createServiceClient()
+  const guard = await requireAdmin()
+  if ('error' in guard) return { error: guard.error }
+  const { service } = guard
+  if (!isId(id)) return { error: 'Invalid request.' }
   const { error } = await service.from('team_members').update({ status: 'inactive' }).eq('id', id)
   if (error) return { error: error.message }
   revalidatePath('/portal/admin/team')
@@ -59,7 +80,10 @@ export async function deleteContent(
   table: 'reports' | 'events' | 'resources' | 'vlogs',
   id: string
 ): Promise<{ error?: string }> {
-  const service = createServiceClient()
+  const guard = await requireAdmin()
+  if ('error' in guard) return { error: guard.error }
+  const { service } = guard
+  if (!isOneOf(CONTENT_TABLES, table) || !isId(id)) return { error: 'Invalid request.' }
   const { error } = await service.from(table).delete().eq('id', id)
   if (error) return { error: error.message }
   revalidatePath('/portal/admin/content')
@@ -72,7 +96,10 @@ export async function unpublishContent(
   table: 'reports' | 'events' | 'resources' | 'vlogs',
   id: string
 ): Promise<{ error?: string }> {
-  const service = createServiceClient()
+  const guard = await requireAdmin()
+  if ('error' in guard) return { error: guard.error }
+  const { service } = guard
+  if (!isOneOf(CONTENT_TABLES, table) || !isId(id)) return { error: 'Invalid request.' }
   const { error } = await service.from(table).update({ status: 'pending_verification' }).eq('id', id)
   if (error) return { error: error.message }
   revalidatePath('/portal/admin/content')
@@ -86,7 +113,12 @@ export async function approveOrReject(
   id: string,
   action: 'published' | 'rejected' | 'verified'
 ): Promise<{ error?: string }> {
-  const service = createServiceClient()
+  const guard = await requireAdmin()
+  if ('error' in guard) return { error: guard.error }
+  const { service } = guard
+  if (!isOneOf(REVIEW_TABLES, table) || !isOneOf(REVIEW_ACTIONS, action) || !isId(id)) {
+    return { error: 'Invalid request.' }
+  }
 
   const updateData: Record<string, string> = { status: action }
   if (table === 'reports' && action === 'published') {
@@ -114,7 +146,12 @@ export async function updateSiteMetric(
   key: string,
   value: string
 ): Promise<{ error?: string }> {
-  const service = createServiceClient()
+  const guard = await requireAdmin()
+  if ('error' in guard) return { error: guard.error }
+  const { service } = guard
+  if (typeof key !== 'string' || !key || key.length > 100 || typeof value !== 'string') {
+    return { error: 'Invalid request.' }
+  }
   const { error } = await service
     .from('site_metrics')
     .upsert({ key, value, updated_at: new Date().toISOString() }, { onConflict: 'key' })
@@ -132,7 +169,10 @@ export async function changeUserRole(
   userId: string,
   newRole: 'ADMIN' | 'CHAPTER' | 'VOLUNTEER'
 ): Promise<{ error?: string }> {
-  const service = createServiceClient()
+  const guard = await requireAdmin()
+  if ('error' in guard) return { error: guard.error }
+  const { service } = guard
+  if (!isId(userId) || !isOneOf(ASSIGNABLE_ROLES, newRole)) return { error: 'Invalid request.' }
   const { error } = await service
     .from('users')
     .update({ role: newRole })
