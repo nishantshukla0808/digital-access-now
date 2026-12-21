@@ -6,12 +6,10 @@ import { createClient } from '@/lib/supabase/server'
 import { createServiceClient } from '@/lib/supabase/service'
 import { sendOtpEmail, sendPasswordResetEmail, sendMagicLinkEmail } from '@/lib/email'
 import { cookies } from 'next/headers'
+import { issueOtp, consumeOtp, TOO_MANY_ATTEMPTS_MESSAGE } from '@/lib/auth/otp'
 import crypto from 'crypto'
 
-// ─── Generate a cryptographically secure 6-digit OTP ──────────────────────
-function generateOTP(): string {
-  return Math.floor(100000 + crypto.randomInt(900000)).toString()
-}
+// One-time codes (signup verification, password reset): lib/auth/otp.ts
 
 // ─── Generate a secure random token for magic links ───────────────────────
 function generateToken(): string {
@@ -105,21 +103,12 @@ export async function signup(formData: FormData) {
     redirect('/portal/register?error=Account+creation+failed.+Please+try+again.')
   }
 
-  // Generate OTP and store it
-  const otp = generateOTP()
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString() // 10 minutes
-
-  const { error: otpError } = await service.from('email_verifications').insert({
-    user_id: userId,
-    email,
-    otp,
-    type: 'signup',
-    expires_at: expiresAt,
-  })
-
-  if (otpError) {
-    console.error('OTP insert error:', otpError)
+  // Generate OTP and store it (lib/auth/otp.ts: one live code, send limit)
+  const issued = await issueOtp(service, { userId, email, type: 'signup' })
+  if ('error' in issued) {
+    redirect(`/portal/verify-email?email=${encodeURIComponent(email)}&error=${encodeURIComponent(issued.error)}`)
   }
+  const otp = issued.otp
 
   // Record the newsletter choice on the profile row. The users row is
   // created by the handle_new_user trigger during createUser above.
@@ -164,29 +153,14 @@ export async function verifyOtp(formData: FormData) {
     redirect(`/portal/verify-email?email=${encodeURIComponent(email)}&error=Account+not+found`)
   }
 
-  // Find valid OTP
-  const { data: verification } = await service
-    .from('email_verifications')
-    .select('*')
-    .eq('user_id', userData.id)
-    .eq('otp', otp)
-    .eq('type', 'signup')
-    .is('used_at', null)
-    .gt('expires_at', new Date().toISOString())
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .single()
-
-  if (!verification) {
-    redirect(`/portal/verify-email?email=${encodeURIComponent(email)}&error=Invalid+or+expired+code.+Please+try+again.`)
+  // Check the code (newest code only, attempt-limited; marks it used)
+  const check = await consumeOtp(service, { userId: userData.id, type: 'signup', otp })
+  if (!check.ok) {
+    const msg = check.reason === 'too_many' ? TOO_MANY_ATTEMPTS_MESSAGE : 'Invalid or expired code. Please try again.'
+    redirect(`/portal/verify-email?email=${encodeURIComponent(email)}&error=${encodeURIComponent(msg)}`)
   }
 
-  // Mark OTP as used and user as verified in our table
-  await service
-    .from('email_verifications')
-    .update({ used_at: new Date().toISOString() })
-    .eq('id', verification.id)
-
+  // Mark user as verified in our table
   await service
     .from('users')
     .update({ is_email_verified: true })
@@ -221,18 +195,12 @@ export async function resendOtp(formData: FormData) {
     redirect(`/portal/verify-email?email=${encodeURIComponent(email)}&error=Account+not+found`)
   }
 
-  const otp = generateOTP()
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString()
+  const issued = await issueOtp(service, { userId: userData.id, email, type: 'signup' })
+  if ('error' in issued) {
+    redirect(`/portal/verify-email?email=${encodeURIComponent(email)}&error=${encodeURIComponent(issued.error)}`)
+  }
 
-  await service.from('email_verifications').insert({
-    user_id: userData.id,
-    email,
-    otp,
-    type: 'signup',
-    expires_at: expiresAt,
-  })
-
-  await sendOtpEmail(email, userData.full_name || 'there', otp)
+  await sendOtpEmail(email, userData.full_name || 'there', issued.otp)
 
   redirect(`/portal/verify-email?email=${encodeURIComponent(email)}&message=New+code+sent!+Check+your+inbox.`)
 }
@@ -294,18 +262,12 @@ export async function resetPassword(formData: FormData) {
     redirect('/portal/forgot-password?message=If+your+email+is+registered,+a+reset+code+has+been+sent.')
   }
 
-  const otp = generateOTP()
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString()
+  const issued = await issueOtp(service, { userId: userData.id, email, type: 'password_reset' })
+  if ('error' in issued) {
+    redirect(`/portal/forgot-password?error=${encodeURIComponent(issued.error)}`)
+  }
 
-  await service.from('email_verifications').insert({
-    user_id: userData.id,
-    email,
-    otp,
-    type: 'password_reset',
-    expires_at: expiresAt,
-  })
-
-  await sendPasswordResetEmail(email, userData.full_name || 'there', otp)
+  await sendPasswordResetEmail(email, userData.full_name || 'there', issued.otp)
 
   redirect(`/portal/reset-password?email=${encodeURIComponent(email)}&message=Reset+code+sent!+Check+your+inbox.`)
 }
@@ -332,32 +294,25 @@ export async function updatePassword(formData: FormData) {
     redirect('/portal/reset-password?error=Account+not+found')
   }
 
-  const { data: verification } = await service
-    .from('email_verifications')
-    .select('id')
-    .eq('user_id', userData.id)
-    .eq('otp', otp)
-    .eq('type', 'password_reset')
-    .is('used_at', null)
-    .gt('expires_at', new Date().toISOString())
-    .limit(1)
-    .single()
+  // Check the password BEFORE using up the code, so a too-short password
+  // doesn't cost the person their code.
+  if (password.length < 8) {
+    redirect(`/portal/reset-password?email=${encodeURIComponent(email)}&error=Password+must+be+at+least+8+characters`)
+  }
 
-  if (!verification) {
-    redirect(`/portal/reset-password?email=${encodeURIComponent(email)}&error=Invalid+or+expired+code`)
+  // Check the code (newest code only, attempt-limited; marks it used)
+  const check = await consumeOtp(service, { userId: userData.id, type: 'password_reset', otp })
+  if (!check.ok) {
+    const msg = check.reason === 'too_many' ? TOO_MANY_ATTEMPTS_MESSAGE : 'Invalid or expired code'
+    redirect(`/portal/reset-password?email=${encodeURIComponent(email)}&error=${encodeURIComponent(msg)}`)
   }
 
   // Update password via admin API
   const { error } = await service.auth.admin.updateUserById(userData.id, { password })
 
   if (error) {
-    redirect(`/portal/reset-password?email=${encodeURIComponent(email)}&error=${encodeURIComponent(error.message)}`)
+    redirect(`/portal/reset-password?email=${encodeURIComponent(email)}&error=${encodeURIComponent(error.message + ' Please request a new code.')}`)
   }
-
-  await service
-    .from('email_verifications')
-    .update({ used_at: new Date().toISOString() })
-    .eq('id', verification.id)
 
   redirect('/portal/login?message=Password+updated!+You+can+now+sign+in.')
 }
@@ -417,19 +372,9 @@ export async function signupForWebsiteDialog(
     .single()
   if (existingWebsite) {
     if (!existingWebsite.is_email_verified) {
-      const otp = generateOTP()
-      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString() // 10 minutes
-      const { error: otpError } = await service.from('email_verifications').insert({
-        user_id: existingWebsite.id,
-        email,
-        otp,
-        type: 'signup',
-        expires_at: expiresAt,
-      })
-      if (otpError) {
-        console.error('OTP insert error:', otpError)
-      }
-      await sendOtpEmail(email, existingWebsite.full_name || fullName, otp)
+      const issued = await issueOtp(service, { userId: existingWebsite.id, email, type: 'signup' })
+      if ('error' in issued) return { ok: false, error: issued.error }
+      await sendOtpEmail(email, existingWebsite.full_name || fullName, issued.otp)
       return { ok: true, email }
     }
     return { ok: false, error: 'An account with this email already exists. Please sign in instead.' }
@@ -527,23 +472,11 @@ export async function signupForWebsiteDialog(
   }
 
   // Generate OTP and store it (same table and rules as the portal flow).
-  const otp = generateOTP()
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString() // 10 minutes
-
-  const { error: otpError } = await service.from('email_verifications').insert({
-    user_id: userId,
-    email,
-    otp,
-    type: 'signup',
-    expires_at: expiresAt,
-  })
-
-  if (otpError) {
-    console.error('OTP insert error:', otpError)
-  }
+  const issued = await issueOtp(service, { userId, email, type: 'signup' })
+  if ('error' in issued) return { ok: false, error: issued.error }
 
   // Send the OTP via Resend
-  await sendOtpEmail(email, fullName, otp)
+  await sendOtpEmail(email, fullName, issued.otp)
 
   return { ok: true, email }
 }
@@ -574,29 +507,16 @@ export async function verifyOtpForWebsiteDialog(
     return { ok: false, error: 'Account not found' }
   }
 
-  // Find valid OTP (same table and rules as the portal flow).
-  const { data: verification } = await service
-    .from('email_verifications')
-    .select('*')
-    .eq('user_id', websiteUser.id)
-    .eq('otp', otp)
-    .eq('type', 'signup')
-    .is('used_at', null)
-    .gt('expires_at', new Date().toISOString())
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .single()
-
-  if (!verification) {
-    return { ok: false, error: 'Invalid or expired code. Please try again.' }
+  // Check the code (same rules as the portal flow; marks it used).
+  const check = await consumeOtp(service, { userId: websiteUser.id, type: 'signup', otp })
+  if (!check.ok) {
+    return {
+      ok: false,
+      error: check.reason === 'too_many' ? TOO_MANY_ATTEMPTS_MESSAGE : 'Invalid or expired code. Please try again.',
+    }
   }
 
-  // Mark OTP as used and the website profile as verified.
-  await service
-    .from('email_verifications')
-    .update({ used_at: new Date().toISOString() })
-    .eq('id', verification.id)
-
+  // Mark the website profile as verified.
   await service
     .from('website_users')
     .update({ is_email_verified: true })
@@ -649,18 +569,10 @@ export async function resendOtpForWebsiteDialog(
     return { ok: false, error: 'Account not found' }
   }
 
-  const otp = generateOTP()
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString()
+  const issued = await issueOtp(service, { userId: websiteUser.id, email, type: 'signup' })
+  if ('error' in issued) return { ok: false, error: issued.error }
 
-  await service.from('email_verifications').insert({
-    user_id: websiteUser.id,
-    email,
-    otp,
-    type: 'signup',
-    expires_at: expiresAt,
-  })
-
-  await sendOtpEmail(email, websiteUser.full_name || 'there', otp)
+  await sendOtpEmail(email, websiteUser.full_name || 'there', issued.otp)
 
   return { ok: true, message: 'New code sent! Check your inbox.' }
 }

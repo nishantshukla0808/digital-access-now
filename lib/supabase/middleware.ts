@@ -7,6 +7,10 @@ export async function updateSession(request: NextRequest) {
     '/portal/register',
     '/portal/forgot-password',
     '/portal/update-password',
+    // Reached while signed OUT (after signup, or from the forgot-password
+    // email code) — must not bounce to login.
+    '/portal/verify-email',
+    '/portal/reset-password',
   ]
 
   const isPortalRoute = request.nextUrl.pathname.startsWith('/portal')
